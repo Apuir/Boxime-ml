@@ -130,6 +130,15 @@ ngram 4=1
         entries = list(struct.iter_unpack("<Qff", data[24:]))
         self.assertEqual(entries, sorted((fnv1a64(w), p, b) for w, p, b in rows[1:]))
 
+    def test_export_onnx_options(self):
+        from nwp.export_onnx import parse_seqs
+
+        self.assertEqual(parse_seqs("32,1,32"), [1, 32])
+        with self.assertRaises(Exception):
+            parse_seqs("0")
+        with self.assertRaises(Exception):
+            parse_seqs("129")
+
     def test_manifest(self):
         for name in ("htp_s1", "htp_s32", "cpu_s1", "cpu_s32"):
             (self.directory / f"{name}.onnx").write_bytes(name.encode())
