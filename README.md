@@ -2,6 +2,8 @@
 
 面向 **Google Colab Pro（200 算力单元）** 与 **高通骁龙 8 Elite Gen 5（SM8850 / Hexagon v81）** 设计的离线模型训练、静态语言模型构建与 QNN HTP 导出工具链。
 
+本仓库是主工程 [Boxime](https://github.com/Apuir/Boxime) 的 `ml/` 子模块，也可独立使用。模型产物不进入 Git，请通过 Releases 发布；与主工程的兼容性由 `BXLM v1` 和 `ModelManifest` 契约约束。
+
 ## 1. 语料配比建议（日常中文输入优先）
 
 | 类别 | 建议占比 | 推荐开源语料示例 | 过滤原则 |
@@ -26,7 +28,7 @@
 ### 步骤 0（可选）：在云端免鉴权流式拉取开源中文语料
 
 ```bash
-python3 ml/corpus/fetch_public_corpus.py \
+python3 corpus/fetch_public_corpus.py \
   --output raw/ \
   --profile student-cs \
   --min-cjk-ratio 0.40
@@ -37,9 +39,9 @@ python3 ml/corpus/fetch_public_corpus.py \
 ### 步骤 A：流式清洗、按权重混配并切分语料
 
 ```bash
-python3 ml/corpus/prepare_daily_corpus.py \
+python3 corpus/prepare_daily_corpus.py \
   --mix-config path/to/mix.json \
-  --output ml/data/daily \
+  --output data/daily \
   --segment
 ```
 
@@ -58,18 +60,18 @@ python3 ml/corpus/prepare_daily_corpus.py \
 ### 步骤 B：构建 KenLM 4-gram 并编译为 `.bxlm`
 
 ```bash
-lmplz -o 4 --prune 0 1 2 3 < ml/data/daily/train.txt > ml/data/daily/daily_4g.arpa
-python3 ml/lm/build_bxlm.py ml/data/daily/daily_4g.arpa ml/exports/boxime.bxlm
+lmplz -o 4 --prune 0 1 2 3 < data/daily/train.txt > data/daily/daily_4g.arpa
+python3 lm/build_bxlm.py data/daily/daily_4g.arpa exports/boxime.bxlm
 ```
 
-生成的 `.bxlm` 与 `rust/crates/boxime-ranker/src/static_lm.rs` 的 `BXLM v1` 格式逐字节一致，可直接 mmap 加载。
+生成的 `.bxlm` 与主工程 `rust/crates/boxime-ranker/src/static_lm.rs` 的 `BXLM v1` 格式逐字节一致，可直接 mmap 加载。
 
 ### 步骤 C：训练 BoximeLM-25M（支持断点续训与 W8A16/W8A8 QAT）
 
 ```bash
-python3 ml/nwp/train.py \
-  --data ml/data/daily \
-  --checkpoint ml/checkpoints/boxime_25m.pt \
+python3 nwp/train.py \
+  --data data/daily \
+  --checkpoint checkpoints/boxime_25m.pt \
   --steps 30000 --batch-size 64 --lr 4e-4 \
   --qat W8A16 --qat-steps 4000 --save-every 1000
 ```
@@ -77,19 +79,19 @@ python3 ml/nwp/train.py \
 Colab 断连后加 `--resume` 即可从 Google Drive 检查点无缝续训；评测执行：
 
 ```bash
-python3 ml/nwp/train.py \
-  --data ml/data/daily \
-  --checkpoint ml/checkpoints/boxime_25m.pt \
+python3 nwp/train.py \
+  --data data/daily \
+  --checkpoint checkpoints/boxime_25m.pt \
   --evaluate test
 ```
 
 ### 步骤 D：导出静态分桶 ONNX（`S=1` / `S=32`, `P_max=128`）与 Hexagon v81 QNN 清单
 
 ```bash
-python3 ml/nwp/export_qnn.py \
-  --checkpoint ml/checkpoints/boxime_25m.pt \
-  --calibration ml/data/daily/val.txt \
-  --output ml/exports/boxime_npu \
+python3 nwp/export_qnn.py \
+  --checkpoint checkpoints/boxime_25m.pt \
+  --calibration data/daily/val.txt \
+  --output exports/boxime_npu \
   --quantization W8A16
 ```
 
@@ -97,9 +99,9 @@ python3 ml/nwp/export_qnn.py \
 
 ## 4. 一键 Colab Notebook 与本地单测
 
-- Colab 笔记本：`ml/notebooks/boxime_colab_pro_train.ipynb`
+- Colab 笔记本：`notebooks/boxime_colab_pro_train.ipynb`
 - 本地单元测试（无需 GPU/联网）：
 
 ```bash
-python3 -m unittest discover -s ml/tests -v
+python3 -m unittest discover -s tests -v
 ```

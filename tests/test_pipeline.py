@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ml.corpus.fetch_public_corpus import (
+from corpus.fetch_public_corpus import (
     PROFILES,
     STUDENT_CS_INTEREST,
     _iter_local_file,
@@ -19,9 +19,9 @@ from ml.corpus.fetch_public_corpus import (
     is_traditional_heavy,
     strip_markup,
 )
-from ml.corpus.prepare_daily_corpus import clean_text, document_hash, mix, split_for
-from ml.lm.build_bxlm import build_bxlm, build_tiny, fnv1a64, write_bxlm
-from ml.nwp.export_qnn import write_commands, write_manifest
+from corpus.prepare_daily_corpus import clean_text, document_hash, mix, split_for
+from lm.build_bxlm import build_bxlm, build_tiny, fnv1a64, write_bxlm
+from nwp.export_qnn import write_commands, write_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -214,7 +214,7 @@ ngram 4=1
                 raise RuntimeError("network timeout")
             return iter(rows)
 
-        with mock.patch("ml.corpus.fetch_public_corpus._open_source_stream", side_effect=fake_open):
+        with mock.patch("corpus.fetch_public_corpus._open_source_stream", side_effect=fake_open):
             stats = fetch_bucket("daily", spec, self.directory, cache_dir=self.directory / "cache")
             self.assertEqual(stats["lines"], 5)
             self.assertEqual(stats["sources"]["broken_opt"], 0)
@@ -256,7 +256,7 @@ ngram 4=1
             {"text": "图书馆自习室下午阳光照进来感觉非常安静舒服"},
             {"text": "食堂二楼新开的麻辣烫窗口排了很长的队伍"},
         ]
-        with mock.patch("ml.corpus.fetch_public_corpus._open_source_stream", return_value=iter(rows)):
+        with mock.patch("corpus.fetch_public_corpus._open_source_stream", return_value=iter(rows)):
             stats = fetch_bucket("modern", spec, self.directory, cache_dir=self.directory / "cache")
             self.assertEqual(stats["lines"], 4)
             lines = (self.directory / "modern.txt").read_text(encoding="utf-8").splitlines()
@@ -265,7 +265,7 @@ ngram 4=1
     @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")
     def test_forward_and_cache(self):
         import torch
-        from ml.nwp.model import BoximeLM, Config, inputs
+        from nwp.model import BoximeLM, Config, inputs
 
         torch.manual_seed(9)
         model = BoximeLM(Config(vocab_size=48, dim=32, heads=4, kv_heads=2, layers=1, hidden=64))
