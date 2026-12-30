@@ -155,3 +155,7 @@ Colab 仅作为云端编排示例，调用的是同一套命令行脚本：
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## 6. 许可
+
+本仓库原创代码以 Apache License 2.0 授权，全文见 [`LICENSE`](LICENSE)。第三方数据集、预训练模型与依赖包遵循各自许可；模型产物与训练语料不纳入本仓库的许可范围。
