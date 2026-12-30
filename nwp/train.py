@@ -10,8 +10,11 @@ from pathlib import Path
 import random
 import time
 
-import torch
-import torch.nn.functional as F
+try:
+    import torch
+    import torch.nn.functional as F
+except ModuleNotFoundError as exc:
+    raise SystemExit("Missing PyTorch; install dependencies with: python3 -m pip install -r requirements.txt") from exc
 
 if __package__:
     from .model import BoximeLM, Config, P_MAX, inputs
@@ -61,26 +64,74 @@ def batches(path, lookup, batch_size, shuffle_seed=None):
             yield torch.tensor(group)
 
 
-def amp_dtype(device):
-    if device.type != "cuda":
+def resolve_device(requested):
+    if requested == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return torch.device("mps")
+        xpu = getattr(torch, "xpu", None)
+        if xpu is not None and xpu.is_available():
+            return torch.device("xpu")
+        return torch.device("cpu")
+    device = torch.device(requested)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA was requested but is not available")
+    if device.type == "mps":
+        mps = getattr(torch.backends, "mps", None)
+        if mps is None or not mps.is_available():
+            raise ValueError("MPS was requested but is not available")
+    if device.type == "xpu":
+        xpu = getattr(torch, "xpu", None)
+        if xpu is None or not xpu.is_available():
+            raise ValueError("XPU was requested but is not available")
+    if device.type not in ("cpu", "cuda", "mps", "xpu"):
+        raise ValueError(f"Unsupported device type: {device.type}")
+    return device
+
+
+def amp_dtype(device, requested="auto"):
+    if requested == "off":
         return None
-    return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    if device.type == "cpu":
+        if requested == "auto":
+            return None
+        raise ValueError("CPU training does not support --amp; use --amp off")
+    if requested == "auto":
+        if device.type == "cuda":
+            return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        if device.type == "xpu":
+            supported = getattr(torch.xpu, "is_bf16_supported", None)
+            return torch.bfloat16 if supported is not None and supported() else None
+        return None
+    dtype = torch.bfloat16 if requested == "bf16" else torch.float16
+    if device.type == "cuda" and dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        raise ValueError("bf16 is not supported on this CUDA device")
+    return dtype
 
 
 def forward_batch(model, batch, device, dtype=None):
     batch = batch.to(device)
     x, target = batch[:, :-1], batch[:, 1:].flatten()
-    # Right padding cannot affect earlier queries under a causal mask.
-    with torch.autocast("cuda", dtype=dtype or torch.bfloat16, enabled=dtype is not None):
+
+    def step():
+        # Right padding cannot affect earlier queries under a causal mask.
         logits = model(*inputs(x, cached=False))[0].flatten(0, 1)
-        loss = F.cross_entropy(logits, target, ignore_index=PAD)
+        return logits, F.cross_entropy(logits, target, ignore_index=PAD)
+
+    if dtype is None:
+        logits, loss = step()
+    else:
+        with torch.autocast(device_type=device.type, dtype=dtype):
+            logits, loss = step()
     return logits, target, loss
 
 
 @torch.no_grad()
-def evaluate(model, path, lookup, batch_size, device):
+def evaluate(model, path, lookup, batch_size, device, amp="auto"):
     model.eval()
-    dtype = amp_dtype(device)
+    dtype = amp_dtype(device, amp)
     total = hits1 = hits5 = unknown = 0
     nll = 0.0
     for batch in batches(path, lookup, batch_size):
@@ -111,7 +162,7 @@ def save(path, model, vocab, optimizer, schedule, step, epoch, offset):
 
 def train(args):
     torch.manual_seed(args.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_device(args.device)
     train_path = args.data / "train.txt"
     schedule = {k: getattr(args, k) for k in ("steps", "batch_size", "lr", "seed", "qat", "qat_steps")}
     step = epoch = offset = 0
@@ -127,7 +178,7 @@ def train(args):
     model.to(device)
     lookup = {word: i for i, word in enumerate(vocab)}
     if args.evaluate:
-        metrics = evaluate(model, args.data / (args.evaluate + ".txt"), lookup, args.batch_size, device)
+        metrics = evaluate(model, args.data / (args.evaluate + ".txt"), lookup, args.batch_size, device, args.amp)
         print(json.dumps({args.evaluate: metrics}))
         return
 
@@ -138,9 +189,9 @@ def train(args):
         optimizer.load_state_dict(state["optimizer"])
         step, epoch, offset = state["step"], state["epoch"], state["offset"]
         del state
-    dtype = amp_dtype(device)
-    use_scaler = dtype == torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+    dtype = amp_dtype(device, args.amp)
+    use_scaler = device.type == "cuda" and dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda") if use_scaler else None
     print(f"{device} parameters={sum(p.numel() for p in model.parameters())} step={step} amp={dtype}",
           flush=True)
     warmup = min(500, max(1, args.steps // 20))
@@ -158,7 +209,7 @@ def train(args):
                 model.qat_bits = {"W8A16": 16, "W8A8": 8}[args.qat]
             optimizer.zero_grad(set_to_none=True)
             _, _, loss = forward_batch(model, batch, device, dtype)
-            if use_scaler:
+            if scaler is not None:
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -187,6 +238,8 @@ def main():
     p.add_argument("--steps", type=int, default=30000)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--lr", type=float, default=4e-4)
+    p.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:N, mps, or xpu")
+    p.add_argument("--amp", choices=("auto", "off", "bf16", "fp16"), default="auto")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--qat", choices=("W8A16", "W8A8"), default="W8A16")
     p.add_argument("--qat-steps", type=int, default=0)
