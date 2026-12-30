@@ -23,6 +23,17 @@
 
 ## 3. 命令行流程
 
+### 步骤 0（可选）：在云端免鉴权流式拉取开源中文语料
+
+```bash
+python3 ml/corpus/fetch_public_corpus.py \
+  --output raw/ \
+  --profile student-cs \
+  --min-cjk-ratio 0.40
+```
+
+脚本直接从 Hugging Face 免鉴权流式拉取并按桶落盘为 `raw/{daily,general,modern}.txt`（支持断点跳过、简体过滤、段落长度归一化与兜底补齐），无需先下载原始语料到本地电脑。
+
 ### 步骤 A：流式清洗、按权重混配并切分语料
 
 ```bash

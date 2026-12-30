@@ -61,11 +61,17 @@ def batches(path, lookup, batch_size, shuffle_seed=None):
             yield torch.tensor(group)
 
 
-def forward_batch(model, batch, device):
+def amp_dtype(device):
+    if device.type != "cuda":
+        return None
+    return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+
+def forward_batch(model, batch, device, dtype=None):
     batch = batch.to(device)
     x, target = batch[:, :-1], batch[:, 1:].flatten()
     # Right padding cannot affect earlier queries under a causal mask.
-    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+    with torch.autocast("cuda", dtype=dtype or torch.bfloat16, enabled=dtype is not None):
         logits = model(*inputs(x, cached=False))[0].flatten(0, 1)
         loss = F.cross_entropy(logits, target, ignore_index=PAD)
     return logits, target, loss
@@ -74,10 +80,11 @@ def forward_batch(model, batch, device):
 @torch.no_grad()
 def evaluate(model, path, lookup, batch_size, device):
     model.eval()
+    dtype = amp_dtype(device)
     total = hits1 = hits5 = unknown = 0
     nll = 0.0
     for batch in batches(path, lookup, batch_size):
-        logits, y, loss = forward_batch(model, batch, device)
+        logits, y, loss = forward_batch(model, batch, device, dtype)
         valid = y != PAD
         count = valid.sum().item()
         nll += count * loss.item()
@@ -131,7 +138,11 @@ def train(args):
         optimizer.load_state_dict(state["optimizer"])
         step, epoch, offset = state["step"], state["epoch"], state["offset"]
         del state
-    print(f"{device} parameters={sum(p.numel() for p in model.parameters())} step={step}", flush=True)
+    dtype = amp_dtype(device)
+    use_scaler = dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+    print(f"{device} parameters={sum(p.numel() for p in model.parameters())} step={step} amp={dtype}",
+          flush=True)
     warmup = min(500, max(1, args.steps // 20))
     start_time = time.monotonic()
     while step < args.steps:
@@ -146,10 +157,17 @@ def train(args):
             if step > args.steps - args.qat_steps:
                 model.qat_bits = {"W8A16": 16, "W8A8": 8}[args.qat]
             optimizer.zero_grad(set_to_none=True)
-            _, _, loss = forward_batch(model, batch, device)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-            optimizer.step()
+            _, _, loss = forward_batch(model, batch, device, dtype)
+            if use_scaler:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                optimizer.step()
             if step == 1 or step % 100 == 0 or step == args.steps:
                 print(f"step={step} loss={loss.item():.4f} lr={lr:.2g} A={model.qat_bits} "
                       f"elapsed={time.monotonic()-start_time:.1f}s", flush=True)

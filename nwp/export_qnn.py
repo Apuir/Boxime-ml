@@ -133,21 +133,25 @@ def export_bucket(model, vocab, args, seq, temp):
         def get_next(self):
             return next(self.rows, None)
 
-    fp = temp / "float.onnx"
-    torch.onnx.export(model, examples[0], str(fp), input_names=input_names,
+    fp_cpu = temp / "float_op20.onnx"
+    fp_htp = temp / "float_op21.onnx"
+    torch.onnx.export(model, examples[0], str(fp_cpu), input_names=input_names,
                       output_names=output_names, opset_version=20, dynamo=False)
-    # Standard UINT16 Q/DQ requires opset 21.
-    graph = onnx.version_converter.convert_version(onnx.load(fp), 21)
-    onnx.save(onnx.shape_inference.infer_shapes(graph), fp)
-    del graph
+    graph20 = onnx.shape_inference.infer_shapes(onnx.load(fp_cpu))
+    onnx.save(graph20, fp_cpu)
+    # Standard UINT16 Q/DQ requires opset 21; keep CPU INT8 on opset 20 to avoid ORT's
+    # QDQPropagation + QDQS8ToU8 output_dtype mismatch on opset 21 QuantizeLinear nodes.
+    graph21 = onnx.version_converter.convert_version(graph20, 21)
+    onnx.save(onnx.shape_inference.infer_shapes(graph21), fp_htp)
+    del graph20, graph21
     htp, cpu = (args.output / f"{provider}_s{seq}.onnx" for provider in ("htp", "cpu"))
     a16 = args.quantization == "W8A16"
-    config = get_qnn_qdq_config(str(fp), Reader(), weight_type=QuantType.QUInt8,
+    config = get_qnn_qdq_config(str(fp_htp), Reader(), weight_type=QuantType.QUInt8,
                                 activation_type=QuantType.QUInt16 if a16 else QuantType.QUInt8,
                                 weight_symmetric=True, activation_symmetric=True)
-    quantize(str(fp), str(htp), config)
+    quantize(str(fp_htp), str(htp), config)
     verify(htp, feeds[0], outputs, 16 if a16 else 8)
-    quantize_static(str(fp), str(cpu), Reader(), activation_type=QuantType.QInt8,
+    quantize_static(str(fp_cpu), str(cpu), Reader(), activation_type=QuantType.QInt8,
                     weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul", "Gather"],
                     extra_options={"MatMulConstBOnly": True, "ActivationSymmetric": True})
     verify(cpu, feeds[0], outputs, 8)
