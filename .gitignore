@@ -7,6 +7,8 @@ data/
 raw/
 checkpoints/
 exports/
+logs/
+*.log
 *.bxlm
 *.onnx
 *.pt
